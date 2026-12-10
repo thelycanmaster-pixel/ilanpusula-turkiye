@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 import requests
 from bs4 import BeautifulSoup
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
 
 ANAHTAR_KELIMELER = [
     "alım", "personel", "memur", "işçi", "sözleşmeli",
@@ -19,14 +19,14 @@ HEADERS = {
 
 def sayfa_getir(url):
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp = requests.get(url, headers=HEADERS, timeout=15)
         if resp.status_code != 200:
             return None
         for enc in ("windows-1254", "utf-8", "iso-8859-9"):
             try:
                 resp.encoding = enc
                 text = resp.text
-                if "Resmî Gazete" in text or "İlan" in text or "<a" in text:
+                if "<a" in text or "İlan" in text or "ilan" in text:
                     return text
             except Exception:
                 continue
@@ -47,8 +47,6 @@ def gun_aday_urlleri(tarih_dt):
     ]
 
 def resmi_gazete_ilanlari_cek(tarih_dt):
-    yil = tarih_dt.strftime("%Y")
-    ay = tarih_dt.strftime("%m")
     kayitlar = []
     gorulen_linkler = set()
     bulunan_sayfa = False
@@ -104,7 +102,7 @@ def resmi_gazete_ilanlari_cek(tarih_dt):
             })
 
     if not bulunan_sayfa:
-        print(f"[{tarih_dt.strftime('%Y-%m-%d')}] Aday ilan sayfalarına erişilemedi.")
+        print(f"[{tarih_dt.strftime('%Y-%m-%d')}] Aday sayfalara erişilemedi.")
     else:
         print(f"[{tarih_dt.strftime('%Y-%m-%d')}] Bulunan ilan: {len(kayitlar)}")
 
@@ -162,3 +160,14 @@ def supabase_aktar(kayitlar):
         print(f"{len(yeni_kayitlar)} yeni ilan Supabase'e eklendi!")
     else:
         print(f"Supabase ekleme hatası ({r.status_code}): {r.text}")
+
+if __name__ == "__main__":
+    print("Bot başlatıldı...")
+    tum_ilanlar = []
+    for fark in range(0, 7):
+        gun = datetime.now() - timedelta(days=fark)
+        tum_ilanlar.extend(resmi_gazete_ilanlari_cek(gun))
+
+    print(f"Toplam bulunan ilan sayısı: {len(tum_ilanlar)}")
+    supabase_aktar(tum_ilanlar)
+    print("Bot tamamlandı.")
