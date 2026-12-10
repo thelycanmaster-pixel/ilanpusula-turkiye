@@ -115,29 +115,50 @@ def supabase_aktar(kayitlar):
         print("Aktarılacak ilan bulunamadı.")
         return
 
-    if not SUPABASE_URL or not SUPABASE_KEY:
+    base_url = SUPABASE_URL.rstrip("/")
+    if not base_url.startswith("http"):
+        base_url = f"https://{base_url}"
+    if base_url.endswith("/rest/v1"):
+        base_url = base_url[:-8]
+
+    if not base_url or not SUPABASE_KEY:
         print("SUPABASE_URL veya SUPABASE_SERVICE_KEY tanımlı değil.")
         return
 
-    endpoint = f"{SUPABASE_URL}/rest/v1/ilanlar?on_conflict=apply_url"
     headers = {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates,return=minimal",
     }
 
-    r = requests.post(endpoint, headers=headers, json=kayitlar, timeout=25)
+    mevcut_linkler = set()
+    try:
+        r_get = requests.get(
+            f"{base_url}/rest/v1/ilanlar?select=apply_url",
+            headers=headers,
+            timeout=20,
+        )
+        if r_get.status_code == 200:
+            for satir in r_get.json():
+                if satir.get("apply_url"):
+                    mevcut_linkler.add(satir["apply_url"])
+        else:
+            print(f"Mevcut ilan kontrolü ({r_get.status_code}): {r_get.text}")
+    except Exception as e:
+        print(f"Mevcut ilan kontrol hatası: {e}")
+
+    yeni_kayitlar = [k for k in kayitlar if k["apply_url"] not in mevcut_linkler]
+    if not yeni_kayitlar:
+        print("Yeni eklenecek ilan yok (zaten kayıtlı).")
+        return
+
+    r = requests.post(
+        f"{base_url}/rest/v1/ilanlar",
+        headers={**headers, "Prefer": "return=minimal"},
+        json=yeni_kayitlar,
+        timeout=25,
+    )
     if r.status_code in (200, 201, 204):
-        print(f"{len(kayitlar)} ilan Supabase ile senkronize edildi.")
+        print(f"{len(yeni_kayitlar)} yeni ilan Supabase'e eklendi!")
     else:
-        print(f"Supabase hatası ({r.status_code}): {r.text}")
-
-if __name__ == "__main__":
-    tum_ilanlar = []
-    for fark in range(0, 7):
-        gun = datetime.now() - timedelta(days=fark)
-        tum_ilanlar.extend(resmi_gazete_ilanlari_cek(gun))
-
-    print(f"Toplam bulunan ilan sayısı: {len(tum_ilanlar)}")
-    supabase_aktar(tum_ilanlar)
+        print(f"Supabase ekleme hatası ({r.status_code}): {r.text}")
