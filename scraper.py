@@ -1,5 +1,6 @@
 import os
 import json
+import re
 from datetime import datetime, timedelta
 import requests
 from bs4 import BeautifulSoup
@@ -8,11 +9,14 @@ from bs4 import BeautifulSoup
 def _temiz_url(val):
     if not val:
         return ""
-    for satir in str(val).splitlines():
-        s = satir.strip().strip("[]\"'`,; ")
-        if s.startswith("https://") or s.startswith("http://"):
-            return s.rstrip("/")
-    return str(val).strip().strip("[]\"'`,; ").rstrip("/")
+    s = str(val).strip().strip("[]\"'`,; ")
+    idx = s.lower().find("https://", 8)
+    if idx != -1:
+        s = s[:idx]
+    idx_http = s.lower().find("http://", 7)
+    if idx_http != -1:
+        s = s[:idx_http]
+    return s.strip().strip("[]\"'`,; ").rstrip("/")
 
 
 SUPABASE_URL = _temiz_url(os.environ.get("SUPABASE_URL", ""))
@@ -29,16 +33,16 @@ HEADERS = {
 }
 
 
-def sayfa_getir(url):
+def sayfa_getir(url, timeout=15):
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=15)
+        resp = requests.get(url, headers=HEADERS, timeout=timeout)
         if resp.status_code != 200:
             return None
         for enc in ("windows-1254", "utf-8", "iso-8859-9"):
             try:
                 resp.encoding = enc
                 text = resp.text
-                if "<a" in text or "İlan" in text or "ilan" in text:
+                if "<a" in text or "{" in text or "ilan" in text.lower():
                     return text
             except Exception:
                 continue
@@ -116,9 +120,136 @@ def resmi_gazete_ilanlari_cek(tarih_dt):
             })
 
     if not bulunan_sayfa:
-        print(f"[{tarih_dt.strftime('%Y-%m-%d')}] Aday sayfalara erişilemedi.")
+        print(f"[Resmi Gazete {tarih_dt.strftime('%Y-%m-%d')}] Aday sayfalara erişilemedi.")
     else:
-        print(f"[{tarih_dt.strftime('%Y-%m-%d')}] Bulunan ilan: {len(kayitlar)}")
+        print(f"[Resmi Gazete {tarih_dt.strftime('%Y-%m-%d')}] Bulunan ilan: {len(kayitlar)}")
+
+    return kayitlar
+
+
+def _json_icinden_ilan_topla(obj, kaynak_adi, varsayilan_sektor, varsayilan_link, kayitlar, gorulen_linkler):
+    if isinstance(obj, list):
+        for item in obj:
+            _json_icinden_ilan_topla(item, kaynak_adi, varsayilan_sektor, varsayilan_link, kayitlar, gorulen_linkler)
+    elif isinstance(obj, dict):
+        baslik = (
+            obj.get("meslekAdi")
+            or obj.get("ilanBasligi")
+            or obj.get("title")
+            or obj.get("ad")
+            or obj.get("pozisyon")
+        )
+        kurum = (
+            obj.get("isyeriUnvani")
+            or obj.get("kurumAdi")
+            or obj.get("company")
+            or obj.get("institution")
+            or ("Kamu Kurumu" if varsayilan_sektor == "kamu" else "Özel Sektör İşvereni")
+        )
+        sehir = obj.get("ilAdi") or obj.get("city") or obj.get("sehir") or "Türkiye Geneli"
+        ilan_no = obj.get("ilanNo") or obj.get("id") or ""
+        link = obj.get("url") or obj.get("applyUrl") or obj.get("link")
+
+        if not link and ilan_no:
+            link = f"{varsayilan_link}?ilanNo={ilan_no}"
+        if not link:
+            link = f"{varsayilan_link}#{len(kayitlar) + 1}"
+
+        if isinstance(baslik, str) and len(baslik.strip()) >= 3 and link not in gorulen_linkler:
+            gorulen_linkler.add(link)
+            sektor = varsayilan_sektor
+            if "kamu" in str(obj.get("isyeriTuru", "")).lower() or "kamu" in str(obj.get("sector", "")).lower():
+                sektor = "kamu"
+
+            kayitlar.append({
+                "title": str(baslik).strip()[:240],
+                "institution": str(kurum).strip()[:120],
+                "sector": sektor,
+                "source": kaynak_adi,
+                "city": str(sehir).strip()[:80],
+                "education": str(obj.get("ogrenimDurumu") or obj.get("education") or "Belirtilmemiş")[:80],
+                "kpss": "KPSS Şartsız" if sektor == "ozel" else "Duyuruya Göre",
+                "work_type": str(obj.get("calismaSekli") or "Tam Zamanlı")[:60],
+                "salary": str(obj.get("ucret") or "İlan Detayında")[:80],
+                "deadline": str(obj.get("sonBasvuruTarihi") or "Açık İlan")[:60],
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "apply_url": str(link).strip()[:400],
+                "summary": f"{str(kurum).strip()} bünyesinde {kaynak_adi} üzerinden yayımlanan açık iş ilanı.",
+                "requirements": json.dumps(["İlgili platformdaki güncel ilan şartlarını taşıma"], ensure_ascii=False),
+                "documents": json.dumps(["Başvuru platformunda istenen özgeçmiş veya belgeler"], ensure_ascii=False),
+            })
+
+        for v in obj.values():
+            if isinstance(v, (list, dict)):
+                _json_icinden_ilan_topla(v, kaynak_adi, varsayilan_sektor, varsayilan_link, kayitlar, gorulen_linkler)
+
+
+def iskur_ve_kamu_portallari_cek():
+    kayitlar = []
+    gorulen_linkler = set()
+    bugun_str = datetime.now().strftime("%Y-%m-%d")
+
+    aday_kaynaklar = [
+        ("İŞKUR", "ozel", "https://esube.iskur.gov.tr/Istihdam/AcikIsIlan.aspx"),
+        ("İŞKUR", "kamu", "https://esube.iskur.gov.tr/Istihdam/AcikIsIlanAra.aspx"),
+        ("Kariyer Kapısı", "kamu", "https://kariyerkapisi.cbiko.gov.tr/Ilanlar"),
+    ]
+
+    for kaynak_adi, varsayilan_sektor, url in aday_kaynaklar:
+        icerik = sayfa_getir(url, timeout=15)
+        if not icerik:
+            print(f"[{kaynak_adi}] Sayfaya erişilemedi veya zaman aşımına uğradı.")
+            continue
+
+        onceki_sayi = len(kayitlar)
+
+        # JSON yanıt ise doğrudan ayrıştır
+        try:
+            parsed_json = json.loads(icerik)
+            _json_icinden_ilan_topla(parsed_json, kaynak_adi, varsayilan_sektor, url, kayitlar, gorulen_linkler)
+        except Exception:
+            pass
+
+        # HTML içindeki ilan satırlarını veya bağlantıları tara
+        soup = BeautifulSoup(icerik, "html.parser")
+        for a in soup.find_all("a"):
+            metin = " ".join(a.get_text(" ", strip=True).split())
+            href = (a.get("href") or "").strip()
+            if not metin or len(metin) < 8 or not href:
+                continue
+            if any(k in metin.lower() for k in ANAHTAR_KELIMELER + ["işçi", "teknisyen", "şoför", "güvenlik", "mühendis", "hemşire", "temizlik"]):
+                if href.startswith("http"):
+                    tam_link = href
+                elif href.startswith("/"):
+                    kok = "/".join(url.split("/")[:3])
+                    tam_link = f"{kok}{href}"
+                else:
+                    base = url.rsplit("/", 1)[0]
+                    tam_link = f"{base}/{href}"
+
+                if tam_link in gorulen_linkler:
+                    continue
+                gorulen_linkler.add(tam_link)
+
+                kayitlar.append({
+                    "title": metin[:240],
+                    "institution": kaynak_adi if varsayilan_sektor == "ozel" else "Kamu Kurumu",
+                    "sector": varsayilan_sektor,
+                    "source": kaynak_adi,
+                    "city": "Türkiye Geneli",
+                    "education": "İlana Göre",
+                    "kpss": "KPSS Şartsız" if varsayilan_sektor == "ozel" else "Duyuruya Göre",
+                    "work_type": "Tam Zamanlı",
+                    "salary": "İlan Detayında",
+                    "deadline": "Açık İlan",
+                    "date": bugun_str,
+                    "apply_url": tam_link[:400],
+                    "summary": f"{kaynak_adi} ({'Kurum Dışı / Özel Sektör' if varsayilan_sektor == 'ozel' else 'Kamu'}) üzerinden yakalanan ilan bağlantısı.",
+                    "requirements": json.dumps(["İlgili ilan sayfasındaki başvuru şartları"], ensure_ascii=False),
+                    "documents": json.dumps(["Resmi başvuru sayfasındaki belgeler"], ensure_ascii=False),
+                })
+
+        print(f"[{kaynak_adi} - {varsayilan_sektor}] Eklenen aday ilan: {len(kayitlar) - onceki_sayi}")
 
     return kayitlar
 
@@ -179,12 +310,15 @@ def supabase_aktar(kayitlar):
 
 
 if __name__ == "__main__":
-    print("Bot başlatıldı...")
+    print("Çok kaynaklı bot başlatıldı...")
     tum_ilanlar = []
+
     for fark in range(0, 7):
         gun = datetime.now() - timedelta(days=fark)
         tum_ilanlar.extend(resmi_gazete_ilanlari_cek(gun))
 
-    print(f"Toplam bulunan ilan sayısı: {len(tum_ilanlar)}")
+    tum_ilanlar.extend(iskur_ve_kamu_portallari_cek())
+
+    print(f"Toplam toplanan ilan sayısı: {len(tum_ilanlar)}")
     supabase_aktar(tum_ilanlar)
     print("Bot tamamlandı.")
